@@ -230,13 +230,18 @@ paths:
         Backend передаёт точную версию, которую компания подписала и отправила, и файл,
         который вернул контрагент. Размер каждого файла после декодирования ограничен 10 МиБ.
 
-        AI Service сравнивает байты и содержимое. При разных байтах он отмечает
-        изменения текста, реквизитов, таблиц, порядка страниц, изображений и вложений.
-        При сравнении содержимого исключаются только однозначно распознанные служебные
-        данные подписи и её визуальная отметка, если она не перекрывает содержимое.
-        Если содержание хотя бы одной части не удалось проверить и подтверждённых
-        отличий нет, результат — inconclusive. Совпадения распознанного текста на сканах
-        для подтверждения совпадения содержимого недостаточно.
+        AI Service сопоставляет соответствующие разделы и сравнивает слова, формулировки,
+        смысл условий, реквизиты, таблицы, порядок страниц, изображения и вложения.
+        Суммы, валюты, даты и реквизиты сторон сверяются как отдельные значения.
+        Для каждого найденного изменения сервис указывает, повлияло ли оно на смысл.
+        Общего семантического сходства документов недостаточно для подтверждения совпадения.
+
+        Пробелы и переносы строк нормализуются, если они не влияют на содержание.
+        Служебные данные подписи и её визуальная отметка исключаются из сравнения,
+        когда их можно однозначно отделить от содержимого. Если часть содержимого
+        проверить не удалось и подтверждённых отличий нет, результат — inconclusive.
+        Совпадения распознанного текста на сканах для подтверждения совпадения
+        всего содержимого недостаточно.
 
         Операция проверяет совпадение версий. Проверка электронной подписи и полномочий
         подписантов находится за пределами этого контракта.
@@ -285,6 +290,7 @@ paths:
                     changes:
                       - kind: modified
                         element: text
+                        semanticImpact: meaning_changed
                         summary: Сумма изменилась со 100 000 до 120 000 рублей.
                         before:
                           page: 1
@@ -299,6 +305,23 @@ paths:
                     returnedDocumentId: demo-25-returned
                     result: same_content
                     changes: []
+                    limitations: []
+                changedWording:
+                  value:
+                    sentDocumentId: demo-27-sent
+                    returnedDocumentId: demo-27-returned
+                    result: content_changed
+                    changes:
+                      - kind: modified
+                        element: text
+                        semanticImpact: meaning_unchanged
+                        summary: Условие о сроке оплаты переформулировано с сохранением того же срока и точки отсчёта.
+                        before:
+                          page: 2
+                          excerpt: Заказчик оплачивает счёт в течение десяти календарных дней после его получения.
+                        after:
+                          page: 2
+                          excerpt: Заказчик оплачивает счёт в течение 10 календарных дней после его получения.
                     limitations: []
                 inconclusive:
                   value:
@@ -632,11 +655,10 @@ components:
           $ref: '#/components/schemas/Identifier'
         result:
           type: string
-          enum: [identical_bytes, same_content, content_changed, inconclusive]
+          enum: [same_content, content_changed, inconclusive]
           description: |
-            identical_bytes — файлы побайтно совпадают.
-            same_content — байты различаются, совпадение содержимого подтверждено.
-            content_changed — есть хотя бы одно подтверждённое изменение содержимого.
+            same_content — совпадение содержимого после допустимой нормализации подтверждено.
+            content_changed — обнаружено изменение содержимого, в том числе переформулировка без изменения смысла.
             inconclusive — подтверждённых изменений нет, совпадение установить нельзя.
         changes:
           type: array
@@ -681,7 +703,7 @@ components:
         - if:
             properties:
               result:
-                enum: [identical_bytes, same_content]
+                const: same_content
           then:
             properties:
               limitations:
@@ -689,7 +711,7 @@ components:
     DocumentChange:
       type: object
       additionalProperties: false
-      required: [kind, element, summary]
+      required: [kind, element, semanticImpact, summary]
       properties:
         kind:
           type: string
@@ -697,6 +719,13 @@ components:
         element:
           type: string
           enum: [text, table, page_order, image, attachment]
+        semanticImpact:
+          type: string
+          enum: [meaning_changed, meaning_unchanged, uncertain]
+          description: |
+            meaning_changed — изменилось значение, условие или смысл элемента.
+            meaning_unchanged — изменение подтверждено, смысл сохранён.
+            uncertain — изменение подтверждено, влияние на смысл оценить не удалось.
         summary:
           type: string
           minLength: 1
