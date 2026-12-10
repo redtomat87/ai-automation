@@ -1,0 +1,672 @@
+openapi: 3.1.1
+info:
+  title: Backend → AI Service
+  version: 0.1.0
+  description: |
+    Внутренний API для разбора договора и оценки контрагента по материалам из треда Loop.
+    Backend вызывает операции синхронно в рамках фоновой обработки. Он получает договор
+    и ИНН от бота Loop для этого вложения. Бот проверяет формат и контрольные цифры без LLM.
+    Backend сравнивает ИНН от бота с ИНН, извлечённым из договора. При совпадении он ищет
+    карточку в Kaiten по ИНН, создаёт её при подтверждённом отсутствии и получает отчёт Rusprofile.
+    Если ИНН не удалось сверить, нет однозначной карточки или актуального отчёта, Backend
+    публикует причину статуса «недостаточно данных» без вызова операции оценки.
+
+    Решение и его основания предназначены для оценки сотрудником в исходном треде.
+    В Kaiten допускается создание отсутствующей карточки. Обновление существующих карточек,
+    подписание, отправка по почте и выгрузка на Яндекс Диск отключены. Все примеры синтетические.
+security:
+  - serviceBearer: []
+paths:
+  /parse_contract:
+    post:
+      operationId: parseContract
+      summary: Разобрать файл договора
+      description: |
+        AI Service определяет тип документа, извлекает ИНН и другие реквизиты, отмечает
+        видимые признаки подписи и печати и связывает находки с источниками.
+        ИНН от бота в запросе не передаётся, чтобы разбор опирался на договор.
+        Статус parsed означает, что из договора однозначно извлечён ИНН контрагента
+        и его контрольные цифры проверены кодом без LLM. Сверку выполняет Backend.
+        Человек может проверять частичный разбор со статусом needs_review.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [file]
+              properties:
+                file:
+                  $ref: '#/components/schemas/DocumentFile'
+            examples:
+              textContract:
+                summary: Синтетический текстовый договор
+                value:
+                  file:
+                    id: doc-demo-17
+                    filename: contract-demo-17.txt
+                    mediaType: text/plain
+                    contentBase64: 0JTQvtCz0L7QstC+0YAg4oSWIERFTU8tMTcg0L7RgiAwMS4xMi4yMDI2CtCa0L7QvdGC0YDQsNCz0LXQvdGCOiDQntCe0J4gwqvQn9GA0LjQvNC10YDCuywg0JjQndCdIDc3MDAwMDAwMDkuCg==
+      responses:
+        '200':
+          description: Результат разбора, включая частичный разбор.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContractParseResult'
+              examples:
+                parsed:
+                  value:
+                    documentId: doc-demo-17
+                    documentType: contract
+                    status: parsed
+                    fields:
+                      counterpartyInn: '7700000009'
+                      counterpartyName: ООО «Пример»
+                      number: DEMO-17
+                      documentDate: '2026-12-01'
+                    visualIndicators:
+                      signaturePresence: unknown
+                      sealPresence: unknown
+                    evidence:
+                      - field: counterpartyInn
+                        location:
+                          source: contract
+                          id: doc-demo-17
+                          page: 1
+                          excerpt: 'Контрагент: ООО «Пример», ИНН 7700000009.'
+                    issues: []
+                needsReview:
+                  value:
+                    documentId: doc-demo-scan
+                    documentType: contract
+                    status: needs_review
+                    fields:
+                      number: DEMO-18
+                    evidence: []
+                    issues:
+                      - code: ambiguous_counterparty
+                        detail: В договоре указаны два ИНН, роль стороны определить не удалось.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/TemporarilyUnavailable'
+  /get_recommendation:
+    post:
+      operationId: getCounterpartyRecommendation
+      summary: Получить решение по контрагенту для оценки человеком
+      description: |
+        После сверки Backend передаёт ИНН от бота, успешный разбор договора, идентификатор
+        найденной или созданной карточки Kaiten и отчёт Rusprofile. AI Service проверяет
+        совпадение ИНН от бота, ИНН из договора и ИНН отчёта, затем оценивает факты
+        по текущей версии правил.
+        Визуальные проверки используют признаки из разбора договора. Без доступных
+        признаков соответствующая проверка получает статус unverifiable.
+        Несовпадение ИНН или даты отчёта с его метаданными, если дату удалось извлечь,
+        возвращает HTTP 422. При нехватке фактов или устаревшем отчёте AI Service
+        возвращает insufficient_data с основаниями.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EvaluationRequest'
+            examples:
+              structuredReport:
+                summary: Отчёт Rusprofile, преобразованный Backend в структурированные факты
+                value:
+                  botCounterpartyInn: '7700000009'
+                  kaitenCardId: demo-42
+                  contract:
+                    documentId: doc-demo-17
+                    documentType: contract
+                    status: parsed
+                    fields:
+                      counterpartyInn: '7700000009'
+                      counterpartyName: ООО «Пример»
+                      number: DEMO-17
+                      documentDate: '2026-12-01'
+                    visualIndicators:
+                      signaturePresence: unknown
+                      sealPresence: unknown
+                    evidence:
+                      - field: counterpartyInn
+                        location:
+                          source: contract
+                          id: doc-demo-17
+                          page: 1
+                    issues: []
+                  report:
+                    source: rusprofile
+                    id: report-demo-42
+                    counterpartyInn: '7700000009'
+                    issuedAt: '2026-12-10T09:30:00Z'
+                    facts:
+                      - key: registration.status
+                        value: active
+                        upstreamReference: registration.status
+      responses:
+        '200':
+          description: Решение для оценки сотрудником, включая вариант «недостаточно данных».
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EvaluationResult'
+              examples:
+                evaluated:
+                  value:
+                    documentId: doc-demo-17
+                    reportId: report-demo-42
+                    counterpartyInn: '7700000009'
+                    decision: reliable
+                    humanReviewRequired: true
+                    policyVersion: demo-1
+                    evaluatedAt: '2026-12-10T09:35:00Z'
+                    reasons:
+                      - code: registration_active
+                        detail: В тестовом отчёте указана действующая регистрация.
+                        evidence:
+                          - source: rusprofile
+                            id: report-demo-42
+                            pointer: /facts/0/value
+                    documentChecks:
+                      - code: signature_presence
+                        status: unverifiable
+                        detail: Переданный текст не содержит визуального слоя для проверки.
+                insufficientData:
+                  value:
+                    documentId: doc-demo-17
+                    reportId: report-demo-42
+                    counterpartyInn: '7700000009'
+                    decision: insufficient_data
+                    humanReviewRequired: true
+                    policyVersion: demo-1
+                    evaluatedAt: '2026-12-10T09:35:00Z'
+                    reasons:
+                      - code: report_stale
+                        detail: Отчёт старше срока, допустимого по применённой версии правил.
+                        evidence:
+                          - source: rusprofile
+                            id: report-demo-42
+                            pointer: /issuedAt
+                    documentChecks: []
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '422':
+          $ref: '#/components/responses/InvalidEvaluation'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/TemporarilyUnavailable'
+components:
+  securitySchemes:
+    serviceBearer:
+      type: http
+      scheme: bearer
+      description: Служебный токен Backend для вызова AI Service по HTTPS.
+  schemas:
+    Identifier:
+      type: string
+      minLength: 1
+      maxLength: 200
+    Inn:
+      type: string
+      pattern: '^(?:[0-9]{10}|[0-9]{12})$'
+      description: ИНН из 10 или 12 цифр. Контрольные цифры проверяются алгоритмом без LLM.
+    DocumentFile:
+      type: object
+      additionalProperties: false
+      required: [id, filename, mediaType, contentBase64]
+      properties:
+        id:
+          $ref: '#/components/schemas/Identifier'
+        filename:
+          type: string
+          minLength: 1
+          maxLength: 255
+        mediaType:
+          type: string
+          enum:
+            - application/pdf
+            - application/vnd.openxmlformats-officedocument.wordprocessingml.document
+            - text/plain
+            - image/jpeg
+            - image/png
+            - image/tiff
+        contentBase64:
+          type: string
+          contentEncoding: base64
+          contentMediaType: application/octet-stream
+          minLength: 4
+          maxLength: 13981016
+          description: Base64 без пробелов. Максимум 10 МиБ после декодирования. Для text/plain используется UTF-8.
+    SourceLocation:
+      type: object
+      additionalProperties: false
+      required: [source, id]
+      oneOf:
+        - required: [page]
+        - required: [pointer]
+      if:
+        properties:
+          source:
+            const: contract
+      then:
+        required: [page]
+      properties:
+        source:
+          type: string
+          enum: [contract, rusprofile]
+        id:
+          $ref: '#/components/schemas/Identifier'
+        page:
+          type: integer
+          minimum: 1
+          description: Номер страницы с единицы. Для текстового файла используется страница 1.
+        pointer:
+          type: string
+          pattern: '^/'
+          description: JSON Pointer относительно объекта report в запросе на оценку.
+        excerpt:
+          type: string
+          maxLength: 500
+    ContractParseResult:
+      type: object
+      additionalProperties: false
+      required: [documentId, documentType, status, fields, evidence, issues]
+      properties:
+        documentId:
+          $ref: '#/components/schemas/Identifier'
+        documentType:
+          type: string
+          enum: [contract, other, unknown]
+        status:
+          type: string
+          enum: [parsed, needs_review]
+        fields:
+          type: object
+          additionalProperties: false
+          properties:
+            counterpartyInn:
+              $ref: '#/components/schemas/Inn'
+            counterpartyName:
+              type: string
+              minLength: 1
+            number:
+              type: string
+              minLength: 1
+            documentDate:
+              type: string
+              format: date
+            signedOn:
+              type: string
+              format: date
+              description: Дата подписания, если прямо указана в тексте или реквизитах.
+            validUntil:
+              type: string
+              format: date
+        visualIndicators:
+          type: object
+          additionalProperties: false
+          properties:
+            signaturePresence:
+              type: string
+              enum: [present, absent, unknown]
+              description: Визуальный признак рукописной подписи.
+            sealPresence:
+              type: string
+              enum: [present, absent, unknown]
+              description: Визуальный признак печати.
+        evidence:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [field, location]
+            properties:
+              field:
+                type: string
+                enum: [counterpartyInn, counterpartyName, number, documentDate, signedOn, validUntil, signaturePresence, sealPresence]
+              location:
+                $ref: '#/components/schemas/SourceLocation'
+        issues:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [code, detail]
+            properties:
+              code:
+                type: string
+                enum: [unreadable_file, not_a_contract, counterparty_inn_missing, counterparty_inn_invalid, ambiguous_counterparty, fields_incomplete]
+              detail:
+                type: string
+                minLength: 1
+      if:
+        properties:
+          status:
+            const: parsed
+      then:
+        properties:
+          documentType:
+            const: contract
+          fields:
+            required: [counterpartyInn]
+          evidence:
+            contains:
+              properties:
+                field:
+                  const: counterpartyInn
+                location:
+                  properties:
+                    source:
+                      const: contract
+                  required: [page]
+          issues:
+            maxItems: 0
+      else:
+        properties:
+          issues:
+            minItems: 1
+    EvaluationRequest:
+      type: object
+      additionalProperties: false
+      required: [botCounterpartyInn, kaitenCardId, contract, report]
+      properties:
+        botCounterpartyInn:
+          $ref: '#/components/schemas/Inn'
+          description: ИНН из связанного сообщения бота Loop. Должен совпадать с ИНН договора и отчёта.
+        kaitenCardId:
+          $ref: '#/components/schemas/Identifier'
+          description: Идентификатор найденной или созданной карточки по сверённому ИНН.
+        contract:
+          $ref: '#/components/schemas/ContractParseResult'
+          properties:
+            status:
+              const: parsed
+        report:
+          $ref: '#/components/schemas/CounterpartyReport'
+    CounterpartyReport:
+      type: object
+      additionalProperties: false
+      required: [source, id, counterpartyInn, issuedAt]
+      oneOf:
+        - required: [file]
+        - required: [facts]
+      properties:
+        source:
+          const: rusprofile
+        id:
+          $ref: '#/components/schemas/Identifier'
+        counterpartyInn:
+          $ref: '#/components/schemas/Inn'
+        issuedAt:
+          type: string
+          format: date-time
+          description: Дата и время формирования отчёта.
+        file:
+          $ref: '#/components/schemas/DocumentFile'
+        facts:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            additionalProperties: false
+            required: [key, value, upstreamReference]
+            properties:
+              key:
+                type: string
+                minLength: 1
+              value:
+                type: [string, number, boolean]
+              upstreamReference:
+                type: string
+                minLength: 1
+                description: Поле или раздел исходного отчёта, из которого получен факт.
+    EvaluationResult:
+      type: object
+      additionalProperties: false
+      required: [documentId, reportId, counterpartyInn, decision, humanReviewRequired, policyVersion, evaluatedAt, reasons, documentChecks]
+      properties:
+        documentId:
+          $ref: '#/components/schemas/Identifier'
+        reportId:
+          $ref: '#/components/schemas/Identifier'
+        counterpartyInn:
+          $ref: '#/components/schemas/Inn'
+        decision:
+          type: string
+          enum: [reliable, unreliable, insufficient_data]
+          description: Надёжен, ненадёжен или недостаточно данных по применённой версии правил.
+        humanReviewRequired:
+          type: boolean
+          const: true
+        policyVersion:
+          $ref: '#/components/schemas/Identifier'
+        evaluatedAt:
+          type: string
+          format: date-time
+        reasons:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            additionalProperties: false
+            required: [code, detail, evidence]
+            properties:
+              code:
+                type: string
+                pattern: '^[a-z][a-z0-9_]*$'
+                description: Код основания из применённой версии правил.
+              detail:
+                type: string
+                minLength: 1
+              evidence:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SourceLocation'
+        documentChecks:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [code, status, detail]
+            properties:
+              code:
+                type: string
+                enum: [required_fields, validity_period, signature_presence, seal_presence]
+              status:
+                type: string
+                enum: [passed, failed, unverifiable, not_applicable]
+              detail:
+                type: string
+                minLength: 1
+                description: Для подписи и печати описывает визуальные признаки и ограничения проверки.
+      if:
+        properties:
+          decision:
+            enum: [reliable, unreliable]
+      then:
+        properties:
+          reasons:
+            items:
+              properties:
+                evidence:
+                  minItems: 1
+    Problem:
+      type: object
+      description: Problem Details (RFC 9457) с машинным полем code. Без содержимого документов и внутренних ошибок.
+      required: [type, status, title, code, detail]
+      properties:
+        type:
+          type: string
+          format: uri-reference
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+        title:
+          type: string
+        code:
+          type: string
+          enum: [malformed_request, authentication_required, forbidden, file_too_large, unsupported_media_type, invalid_input, counterparty_mismatch, internal_error, temporarily_unavailable]
+        detail:
+          type: string
+  responses:
+    BadRequest:
+      description: Невалидный JSON или Base64.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            status: 400
+            title: Bad Request
+            code: malformed_request
+            detail: Не удалось декодировать Base64 в поле contentBase64.
+    Unauthorized:
+      description: Служебный токен отсутствует или недействителен.
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+          example: Bearer
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            status: 401
+            title: Unauthorized
+            code: authentication_required
+            detail: Требуется действительный служебный токен.
+    Forbidden:
+      description: Служебная учётная запись не имеет доступа к операции.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            status: 403
+            title: Forbidden
+            code: forbidden
+            detail: У служебной учётной записи нет права на вызов этой операции.
+    PayloadTooLarge:
+      description: После декодирования размер файла превышает 10 МиБ.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            status: 413
+            title: Content Too Large
+            code: file_too_large
+            detail: Максимальный размер файла после декодирования составляет 10 МиБ.
+    UnsupportedMedia:
+      description: Content-Type запроса или формат файла не поддерживается.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            status: 415
+            title: Unsupported Media Type
+            code: unsupported_media_type
+            detail: Формат вложения не входит в список поддерживаемых.
+    InvalidInput:
+      description: JSON разобран, но обязательные поля отсутствуют или значения не проходят проверку.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            status: 422
+            title: Unprocessable Content
+            code: invalid_input
+            detail: В поле file отсутствует идентификатор.
+    InvalidEvaluation:
+      description: Некорректные данные запроса, противоречивые метаданные или несовпадение ИНН.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            invalidInput:
+              value:
+                type: about:blank
+                status: 422
+                title: Unprocessable Content
+                code: invalid_input
+                detail: Для оценки требуется разбор со статусом parsed.
+            mismatchedCounterparty:
+              value:
+                type: about:blank
+                status: 422
+                title: Unprocessable Content
+                code: counterparty_mismatch
+                detail: ИНН отчёта не совпадает с ИНН контрагента из договора.
+            mismatchedBotInn:
+              value:
+                type: about:blank
+                status: 422
+                title: Unprocessable Content
+                code: counterparty_mismatch
+                detail: ИНН от бота Loop не совпадает с ИНН контрагента из договора.
+    InternalError:
+      description: Непредвиденная ошибка AI Service.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            status: 500
+            title: Internal Server Error
+            code: internal_error
+            detail: Не удалось завершить обработку.
+    TemporarilyUnavailable:
+      description: AI Service или нужный сервис инференса недоступен. Запрос можно повторить.
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+            minimum: 0
+          description: Сколько секунд ждать перед повтором, если время известно.
+          example: 30
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            status: 503
+            title: Service Unavailable
+            code: temporarily_unavailable
+            detail: Обработка временно недоступна.
