@@ -1,0 +1,69 @@
+---
+title: Оценка решения по контрагенту в треде Loop
+---
+sequenceDiagram
+    actor Requester as Сотрудник (инициатор)
+    participant Chat as Loop
+    participant Backend
+    participant Kaiten
+    participant Rusprofile
+    box rgb(224, 242, 255) AI Service
+        participant API as API анализа
+        participant Coordinator as Координатор анализа
+        participant Extraction as Извлечение содержимого
+        participant Classification as Классификация и реквизиты
+        participant ModelClient as Клиент модели
+        participant Checks as Проверки документа
+        participant Risk as Оценка контрагента
+    end
+    participant Inference as Сервис инференса
+
+    Requester->>Chat: Загружает договор в тред
+    Chat-)Backend: Событие о вложении
+    Backend->>Chat: Скачивает договор
+    Chat-->>Backend: Файл договора
+    Backend->>API: POST /parse_contract (файл договора)
+    API->>Coordinator: Запускает разбор
+    Coordinator->>Extraction: Извлекает текст, для скана использует OCR
+    Extraction-->>Coordinator: Текст и качество
+    Coordinator->>Classification: Определяет тип, извлекает ИНН и реквизиты
+    Classification->>ModelClient: Запрашивает разбор текста
+    ModelClient->>Inference: Запрашивает извлечение полей
+    Inference-->>ModelClient: Результат модели
+    ModelClient-->>Classification: Поля после проверки структуры
+    Classification-->>Coordinator: Тип, ИНН, реквизиты и источники
+    Coordinator-->>API: Результат разбора
+    API-->>Backend: Реквизиты и ссылки на страницы или причина неполного разбора
+
+    opt ИНН контрагента установлен однозначно
+        Backend->>Kaiten: Ищет карточку по ИНН
+        Kaiten-->>Backend: Карточка или отсутствие совпадения
+        opt Карточка найдена
+            Backend->>Rusprofile: Получает отчёт по ИНН через API
+            Rusprofile-->>Backend: Отчёт и дата или ошибка получения
+        end
+    end
+
+    alt Карточка найдена и отчёт актуален
+        Backend->>API: POST /get_recommendation (разбор договора и отчёт)
+        API->>Coordinator: Запускает оценку
+        opt Отчёт получен в виде файла
+            Coordinator->>Extraction: Извлекает содержимое отчёта
+            Extraction-->>Coordinator: Текст и качество
+        end
+        Coordinator->>Classification: Извлекает факты из отчёта и ссылки на источники
+        Classification-->>Coordinator: Факты и источники
+        Coordinator->>Checks: Проверяет обязательные поля, срок и признаки подписи
+        Checks-->>Coordinator: Результаты проверок и ограничения
+        Coordinator->>Risk: Применяет критерии риска к фактам
+        Risk-->>Coordinator: Оценка и основания
+        Coordinator-->>API: Решение и основания
+        API-->>Backend: Решение, основания и источники
+    else ИНН, карточка или актуальный отчёт недоступны
+        Note right of Backend: Формирует итог «недостаточно данных» и указывает причину
+    end
+
+    Backend->>Chat: Публикует решение и основания в исходном треде
+    Chat-)Requester: Показывает итог и источники
+    Requester->>Chat: Оценивает решение
+    Note over Requester,Backend: Режим оценки. Файлы не подписываются, не отправляются по почте и не выгружаются на Яндекс Диск. Карточка Kaiten не меняется.
