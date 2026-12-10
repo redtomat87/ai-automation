@@ -1,0 +1,35 @@
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+!.env.*.example
+/secrets/
+*.pem
+*.key
+
+# Local documents, reports and exports
+/data/
+/local/
+/artifacts/
+/logs/
+*.log
+
+# Python and frontend tooling
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+node_modules/
+/build/
+/dist/
+
+# Editor and Structurizr Local state
+.DS_Store
+.idea/
+.serena/
+.structurizr/
+/architecture/c4/workspace.json
+/architecture/c4/workspace.json.*
