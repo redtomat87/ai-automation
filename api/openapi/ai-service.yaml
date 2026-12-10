@@ -1,7 +1,7 @@
 openapi: 3.1.1
 info:
   title: Backend → AI Service
-  version: 0.1.0
+  version: 0.2.0
   description: |
     Внутренний API для разбора договора и оценки контрагента по материалам из треда Loop.
     Backend вызывает операции синхронно в рамках фоновой обработки. Он получает договор
@@ -13,7 +13,10 @@ info:
 
     Решение и его основания предназначены для оценки сотрудником в исходном треде.
     В Kaiten допускается создание отсутствующей карточки. Обновление существующих карточек,
-    подписание, отправка по почте и выгрузка на Яндекс Диск отключены. Все примеры синтетические.
+    подписание, отправка по почте и выгрузка на Яндекс Диск отключены.
+
+    Отдельная операция сравнивает отправленную подписанную версию документа с версией,
+    которую контрагент вернул после подписания. Все примеры синтетические.
 security:
   - serviceBearer: []
 paths:
@@ -215,6 +218,110 @@ paths:
           $ref: '#/components/responses/UnsupportedMedia'
         '422':
           $ref: '#/components/responses/InvalidEvaluation'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/TemporarilyUnavailable'
+  /compare_documents:
+    post:
+      operationId: compareDocumentVersions
+      summary: Сравнить отправленный документ с версией от контрагента
+      description: |
+        Backend передаёт точную версию, которую компания подписала и отправила, и файл,
+        который вернул контрагент. Размер каждого файла после декодирования ограничен 10 МиБ.
+
+        AI Service сравнивает байты и содержимое. При разных байтах он отмечает
+        изменения текста, реквизитов, таблиц, порядка страниц, изображений и вложений.
+        При сравнении содержимого исключаются только однозначно распознанные служебные
+        данные подписи и её визуальная отметка, если она не перекрывает содержимое.
+        Если содержание хотя бы одной части не удалось проверить и подтверждённых
+        отличий нет, результат — inconclusive. Совпадения распознанного текста на сканах
+        для подтверждения совпадения содержимого недостаточно.
+
+        Операция проверяет совпадение версий. Проверка электронной подписи и полномочий
+        подписантов находится за пределами этого контракта.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [sentDocument, returnedDocument]
+              properties:
+                sentDocument:
+                  $ref: '#/components/schemas/DocumentFile'
+                  description: Точная версия, которую компания подписала и отправила.
+                returnedDocument:
+                  $ref: '#/components/schemas/DocumentFile'
+                  description: Файл, полученный от контрагента после подписания.
+            examples:
+              changedAmount:
+                summary: Синтетические версии с различающейся суммой
+                value:
+                  sentDocument:
+                    id: demo-24-sent
+                    filename: demo-24-sent.txt
+                    mediaType: text/plain
+                    contentBase64: RG9jdW1lbnQgREVNTy0yNApBbW91bnQ6IDEwMDAwMCBSVUIK
+                  returnedDocument:
+                    id: demo-24-returned
+                    filename: demo-24-returned.txt
+                    mediaType: text/plain
+                    contentBase64: RG9jdW1lbnQgREVNTy0yNApBbW91bnQ6IDEyMDAwMCBSVUIK
+      responses:
+        '200':
+          description: Результат сравнения с подтверждёнными отличиями и ограничениями проверки.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentComparison'
+              examples:
+                changedAmount:
+                  value:
+                    sentDocumentId: demo-24-sent
+                    returnedDocumentId: demo-24-returned
+                    result: content_changed
+                    changes:
+                      - kind: modified
+                        element: text
+                        summary: Сумма изменилась со 100 000 до 120 000 рублей.
+                        before:
+                          page: 1
+                          excerpt: 'Amount: 100000 RUB'
+                        after:
+                          page: 1
+                          excerpt: 'Amount: 120000 RUB'
+                    limitations: []
+                sameContent:
+                  value:
+                    sentDocumentId: demo-25-sent
+                    returnedDocumentId: demo-25-returned
+                    result: same_content
+                    changes: []
+                    limitations: []
+                inconclusive:
+                  value:
+                    sentDocumentId: demo-26-sent
+                    returnedDocumentId: demo-26-returned
+                    result: inconclusive
+                    changes: []
+                    limitations:
+                      - code: ambiguous_signature_area
+                        documentId: demo-26-returned
+                        detail: Визуальная отметка подписи перекрывает текст на второй странице.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
         '500':
           $ref: '#/components/responses/InternalError'
         '503':
@@ -514,6 +621,129 @@ components:
               properties:
                 evidence:
                   minItems: 1
+    DocumentComparison:
+      type: object
+      additionalProperties: false
+      required: [sentDocumentId, returnedDocumentId, result, changes, limitations]
+      properties:
+        sentDocumentId:
+          $ref: '#/components/schemas/Identifier'
+        returnedDocumentId:
+          $ref: '#/components/schemas/Identifier'
+        result:
+          type: string
+          enum: [identical_bytes, same_content, content_changed, inconclusive]
+          description: |
+            identical_bytes — файлы побайтно совпадают.
+            same_content — байты различаются, совпадение содержимого подтверждено.
+            content_changed — есть хотя бы одно подтверждённое изменение содержимого.
+            inconclusive — подтверждённых изменений нет, совпадение установить нельзя.
+        changes:
+          type: array
+          items:
+            $ref: '#/components/schemas/DocumentChange'
+        limitations:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [code, documentId, detail]
+            properties:
+              code:
+                type: string
+                enum: [unreadable_content, encrypted_content, unsupported_content, ambiguous_signature_area]
+              documentId:
+                $ref: '#/components/schemas/Identifier'
+              detail:
+                type: string
+                minLength: 1
+      allOf:
+        - if:
+            properties:
+              result:
+                const: content_changed
+          then:
+            properties:
+              changes:
+                minItems: 1
+          else:
+            properties:
+              changes:
+                maxItems: 0
+        - if:
+            properties:
+              result:
+                const: inconclusive
+          then:
+            properties:
+              limitations:
+                minItems: 1
+        - if:
+            properties:
+              result:
+                enum: [identical_bytes, same_content]
+          then:
+            properties:
+              limitations:
+                maxItems: 0
+    DocumentChange:
+      type: object
+      additionalProperties: false
+      required: [kind, element, summary]
+      properties:
+        kind:
+          type: string
+          enum: [added, removed, modified]
+        element:
+          type: string
+          enum: [text, table, page_order, image, attachment]
+        summary:
+          type: string
+          minLength: 1
+        before:
+          $ref: '#/components/schemas/ComparisonLocation'
+          description: Место изменения в отправленной версии.
+        after:
+          $ref: '#/components/schemas/ComparisonLocation'
+          description: Место изменения в возвращённой версии.
+      allOf:
+        - if:
+            properties:
+              kind:
+                enum: [removed, modified]
+          then:
+            required: [before]
+          else:
+            not:
+              required: [before]
+        - if:
+            properties:
+              kind:
+                enum: [added, modified]
+          then:
+            required: [after]
+          else:
+            not:
+              required: [after]
+    ComparisonLocation:
+      type: object
+      additionalProperties: false
+      anyOf:
+        - required: [page]
+        - required: [locator]
+      properties:
+        page:
+          type: integer
+          minimum: 1
+          description: Номер страницы с единицы. Для текстового файла используется страница 1.
+        locator:
+          type: string
+          minLength: 1
+          description: Раздел, элемент таблицы, изображение или имя вложения.
+        excerpt:
+          type: string
+          maxLength: 500
+          description: Короткий фрагмент, показывающий изменение.
     Problem:
       type: object
       description: Problem Details (RFC 9457) с машинным полем code. Без содержимого документов и внутренних ошибок.
@@ -610,7 +840,7 @@ components:
             status: 422
             title: Unprocessable Content
             code: invalid_input
-            detail: В поле file отсутствует идентификатор.
+            detail: Не указан идентификатор одного из файлов.
     InvalidEvaluation:
       description: Некорректные данные запроса, противоречивые метаданные или несовпадение ИНН.
       content:
