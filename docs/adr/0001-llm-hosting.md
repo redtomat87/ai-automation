@@ -1,6 +1,6 @@
 # Размещение LLM для PoC и MVP на сервере Selectel с NVIDIA T4
 
-**Status:** Proposed — на архитектурное ревью
+**Status:** Accepted
 **Date:** 2026-12-16
 **Decision-makers:** Архитектор, CTO, Представитель бизнеса
 **consulted:** Юридическая служба, руководитель офиса, CTO
